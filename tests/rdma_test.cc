@@ -1,5 +1,6 @@
 #include "rdma.h"
 #include "tcp.h" // Both transports must be includable in one translation unit.
+#include "collective_checks.h"
 
 #include <fcntl.h>
 #include <netdb.h>
@@ -497,6 +498,47 @@ void asyncDestruction() {
     expectFailure([&] { receive.wait(); });
 }
 
+void collectiveRing(int world) {
+    std::vector<std::unique_ptr<RDMATransport>> previous(world), next(world);
+    for (int rank = 0; rank < world; ++rank) {
+        auto pair = makePair();
+        next[rank] = std::move(pair.first);
+        previous[(rank + 1) % world] = std::move(pair.second);
+    }
+    auto cancel = [&] {
+        for (int rank = 0; rank < world; ++rank) {
+            previous[rank]->shutdown();
+            next[rank]->shutdown();
+        }
+    };
+    std::vector<std::exception_ptr> errors(world);
+    std::vector<std::thread> ranks;
+    try {
+        for (int rank = 0; rank < world; ++rank) {
+            ranks.emplace_back([&, rank] {
+                try {
+                    TransportCommunicationInfo comm{world, rank, *previous[rank], *next[rank]};
+                    test::checkCollectives(comm);
+                } catch (...) {
+                    errors[rank] = std::current_exception();
+                    cancel();
+                }
+            });
+        }
+    } catch (...) {
+        cancel();
+        for (auto& rank : ranks)
+            rank.join();
+        throw;
+    }
+    for (auto& rank : ranks)
+        rank.join();
+    for (const auto& error : errors)
+        if (error)
+            std::rethrow_exception(error);
+    std::cout << "PASS: " << world << " ranks over fake RDMA: all-gather/in-place and all-reduce\n";
+}
+
 void cancellationAndErrors() {
     for (const char* operation : {"send", "poll"}) {
         auto pair = makePair();
@@ -577,6 +619,10 @@ int main() {
         fake::noLeaks();
         cancellationAndErrors();
         fake::noLeaks();
+        for (int world : {2, 8}) {
+            collectiveRing(world);
+            fake::noLeaks();
+        }
         std::cout << "PASS: RDMA native endpoints, 16 slots, async progress/FIFO, duplex, cancellation, cleanup\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

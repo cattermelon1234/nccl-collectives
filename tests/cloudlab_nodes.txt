@@ -1,0 +1,10 @@
+# SSH destination followed by an optional RDMA experiment IPv4 address.
+# The order assigns ranks 0-7. SSH/control addresses are never used for RDMA.
+bling212@hp034.utah.cloudlab.us
+bling212@hp003.utah.cloudlab.us
+bling212@hp036.utah.cloudlab.us
+bling212@hp014.utah.cloudlab.us
+bling212@hp020.utah.cloudlab.us
+bling212@hp009.utah.cloudlab.us
+bling212@hp015.utah.cloudlab.us
+bling212@hp011.utah.cloudlab.us

@@ -10,3 +10,8 @@ void allGather(const float* input, float* output, std::size_t chunkSize,
 
 // In-place sum across ranks; count need not be divisible by worldSize.
 void allReduce(float* data, std::size_t count, CommunicationInfo& comm);
+
+// Same ring algorithms over Transport endpoints, including RDMATransport.
+void allGather(const float* input, float* output, std::size_t chunkSize,
+               TransportCommunicationInfo& comm);
+void allReduce(float* data, std::size_t count, TransportCommunicationInfo& comm);

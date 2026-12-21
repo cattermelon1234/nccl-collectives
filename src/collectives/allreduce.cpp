@@ -1,10 +1,13 @@
 #include "collectives.h"
+#include "../transport/transport.h"
 
 #include <limits>
 #include <stdexcept>
 #include <vector>
 
-void allReduce(float *data, std::size_t count, CommunicationInfo &comm) {
+namespace {
+template <class Communicator>
+void allReduceRing(float *data, std::size_t count, Communicator &comm) {
   if (comm.worldSize <= 0 || comm.rank < 0 || comm.rank >= comm.worldSize)
     throw std::invalid_argument("Invalid communicator");
   if (count > std::numeric_limits<std::size_t>::max() / sizeof(float))
@@ -50,4 +53,13 @@ void allReduce(float *data, std::size_t count, CommunicationInfo &comm) {
              data + offsets[recvIdx], chunkCount(recvIdx) * sizeof(float));
     sendIdx = recvIdx;
   }
+}
+} // namespace
+
+void allReduce(float* data, std::size_t count, CommunicationInfo& comm) {
+    allReduceRing(data, count, comm);
+}
+
+void allReduce(float* data, std::size_t count, TransportCommunicationInfo& comm) {
+    allReduceRing(data, count, comm);
 }

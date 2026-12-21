@@ -10,7 +10,8 @@ inline float gatherValue(int rank, std::size_t index) {
     return static_cast<float>(rank * 1000 + static_cast<int>(index % 997));
 }
 
-inline void checkGather(std::size_t count, CommunicationInfo& comm, bool inPlace) {
+template <class Communicator>
+inline void checkGather(std::size_t count, Communicator& comm, bool inPlace) {
     std::vector<float> input(count);
     std::vector<float> output(count * comm.worldSize, -1.0f);
     for (std::size_t i = 0; i < count; ++i)
@@ -33,7 +34,8 @@ inline void checkGather(std::size_t count, CommunicationInfo& comm, bool inPlace
     }
 }
 
-inline void checkReduce(std::size_t count, CommunicationInfo& comm) {
+template <class Communicator>
+inline void checkReduce(std::size_t count, Communicator& comm) {
     std::vector<float> data(count);
     for (std::size_t i = 0; i < count; ++i)
         data[i] = static_cast<float>(comm.rank * 100 + static_cast<int>(i % 97) - 48);
@@ -46,7 +48,8 @@ inline void checkReduce(std::size_t count, CommunicationInfo& comm) {
     }
 }
 
-inline void checkCollectives(CommunicationInfo& comm) {
+template <class Communicator>
+inline void checkCollectives(Communicator& comm) {
     for (std::size_t count : {std::size_t(0), std::size_t(1), std::size_t(7), std::size_t(1048583)}) {
         checkGather(count, comm, false);
         checkGather(count, comm, true);
