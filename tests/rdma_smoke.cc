@@ -29,8 +29,17 @@ int main(int argc, char** argv) {
         std::vector<char> outgoing(2 * RDMATransport::BUFFER_SIZE + 123), incoming(outgoing.size());
         for (size_t i = 0; i < outgoing.size(); ++i)
             outgoing[i] = static_cast<char>((i + (server ? 17 : 0)) % 251);
-        sendRecv(*connection, outgoing.data(), outgoing.size(),
-                 *connection, incoming.data(), incoming.size());
+        auto receive = connection->recvAsync(incoming.data(), incoming.size());
+        auto send = connection->sendAsync(outgoing.data(), outgoing.size());
+        // Independent computation can run here; the progress thread advances
+        // transfers beyond the first 16 slots without polling from this thread.
+        size_t checksum = 0;
+        for (size_t i = 0; i < 100000; ++i)
+            checksum += i % 251;
+        send.wait();
+        receive.wait();
+        if (!send.test() || !receive.test() || checksum == 0)
+            throw std::runtime_error("RDMA async completion check failed");
         for (size_t i = 0; i < incoming.size(); ++i)
             if (incoming[i] != static_cast<char>((i + (server ? 0 : 17)) % 251))
                 throw std::runtime_error("RDMA transfer corrupted data");
@@ -48,7 +57,7 @@ int main(int argc, char** argv) {
         }
         if (std::string(received, sizeof(received)) != std::string(message, sizeof(message)))
             throw std::runtime_error("RDMA stream boundary check failed");
-        std::cout << "PASS: native RDMA duplex, multi-buffer transfer, stream boundaries\n";
+        std::cout << "PASS: native RDMA async duplex, 16-slot transfer, stream boundaries\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
