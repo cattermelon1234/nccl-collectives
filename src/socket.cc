@@ -1,5 +1,4 @@
 #include "socket.h"
-#include "duplex_helper.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -14,7 +13,6 @@
 #include <limits>
 #include <stdexcept>
 #include <system_error>
-#include <thread>
 #include <utility>
 
 namespace {
@@ -30,6 +28,35 @@ void suppressSigpipe(int fd) {
 #else
     (void)fd;
 #endif
+}
+
+void waitReady(int fd, short events, std::chrono::milliseconds timeout);
+
+// Connected sockets stay non-blocking; every wait goes through poll(), which
+// is what lets one thread drive both directions in sendRecv.
+void setNonBlocking(int fd) {
+    int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+        throwError("fcntl O_NONBLOCK");
+}
+
+// Wait for readiness on a connected socket; a zero timeout waits forever.
+void waitIO(int fd, short events, std::chrono::milliseconds timeout) {
+    if (timeout.count() > 0) {
+        waitReady(fd, events, timeout);
+        return;
+    }
+    for (;;) {
+        pollfd descriptor{fd, events, 0};
+        int result = ::poll(&descriptor, 1, -1);
+        if (result > 0) {
+            if (descriptor.revents & POLLNVAL)
+                throw std::system_error(EBADF, std::generic_category(), "poll");
+            return;
+        }
+        if (result < 0 && errno != EINTR)
+            throwError("poll");
+    }
 }
 
 void waitReady(int fd, short events, std::chrono::milliseconds timeout) {
@@ -59,6 +86,7 @@ Socket::Socket(int connectedFd) : fd(connectedFd) {
         throw std::invalid_argument("Invalid socket descriptor");
     try {
         suppressSigpipe(fd);
+        setNonBlocking(fd);
     } catch (...) {
         close();
         throw;
@@ -67,12 +95,14 @@ Socket::Socket(int connectedFd) : fd(connectedFd) {
 
 Socket::~Socket() { close(); }
 
-Socket::Socket(Socket&& other) noexcept : fd(std::exchange(other.fd, -1)) {}
+Socket::Socket(Socket&& other) noexcept
+    : fd(std::exchange(other.fd, -1)), timeout_(std::exchange(other.timeout_, std::chrono::milliseconds{0})) {}
 
 Socket& Socket::operator=(Socket&& other) noexcept {
     if (this != &other) {
         close();
         fd = std::exchange(other.fd, -1);
+        timeout_ = std::exchange(other.timeout_, std::chrono::milliseconds{0});
     }
     return *this;
 }
@@ -125,6 +155,7 @@ Socket Socket::accept(std::chrono::milliseconds timeout) {
     if (client.fd < 0)
         throwError("accept");
     suppressSigpipe(client.fd);
+    setNonBlocking(client.fd);
     return client;
 }
 
@@ -143,9 +174,7 @@ void Socket::connect(const std::string& ip, uint16_t port,
         throwError("socket");
     try {
         suppressSigpipe(fd);
-        int flags = ::fcntl(fd, F_GETFL, 0);
-        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
-            throwError("fcntl");
+        setNonBlocking(fd);
         if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
             if (errno != EINPROGRESS && errno != EINTR)
                 throwError("connect");
@@ -157,8 +186,7 @@ void Socket::connect(const std::string& ip, uint16_t port,
             if (error != 0)
                 throw std::system_error(error, std::generic_category(), "connect");
         }
-        if (::fcntl(fd, F_SETFL, flags) < 0)
-            throwError("fcntl");
+        // Stay non-blocking: all I/O waits in poll().
     } catch (...) {
         close();
         throw;
@@ -168,77 +196,143 @@ void Socket::connect(const std::string& ip, uint16_t port,
 void Socket::setTimeout(std::chrono::milliseconds timeout) {
     if (timeout.count() < 0)
         throw std::invalid_argument("Negative I/O timeout");
-    timeval value{};
-    value.tv_sec = static_cast<decltype(value.tv_sec)>(timeout.count() / 1000);
-    value.tv_usec = static_cast<decltype(value.tv_usec)>((timeout.count() % 1000) * 1000);
-    if (::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &value, sizeof(value)) < 0 ||
-        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &value, sizeof(value)) < 0)
-        throwError("setsockopt timeout");
+    if (fd < 0)
+        throw std::system_error(EBADF, std::generic_category(), "setTimeout");
+    // Enforced by the poll() waits in sendAll, recvAll, and sendRecv.
+    timeout_ = timeout;
 }
+
+namespace {
+#ifdef MSG_NOSIGNAL
+constexpr int SEND_FLAGS = MSG_DONTWAIT | MSG_NOSIGNAL;
+#else
+constexpr int SEND_FLAGS = MSG_DONTWAIT;
+#endif
+
+size_t chunk(size_t bytes) {
+    return std::min(bytes, static_cast<size_t>(std::numeric_limits<ssize_t>::max()));
+}
+
+// One attempt on a non-blocking socket; returns the bytes moved, or 0 if it
+// would block.
+size_t trySend(int fd, const char* data, size_t bytes) {
+    for (;;) {
+        ssize_t n = ::send(fd, data, chunk(bytes), SEND_FLAGS);
+        if (n > 0)
+            return static_cast<size_t>(n);
+        if (n == 0)
+            throw std::runtime_error("send made no progress");
+        if (errno == EINTR)
+            continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return 0;
+        throwError("send");
+    }
+}
+
+size_t tryRecv(int fd, char* data, size_t bytes) {
+    for (;;) {
+        ssize_t n = ::recv(fd, data, chunk(bytes), MSG_DONTWAIT);
+        if (n > 0)
+            return static_cast<size_t>(n);
+        if (n == 0)
+            throw std::runtime_error("Peer disconnected");
+        if (errno == EINTR)
+            continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return 0;
+        throwError("recv");
+    }
+}
+} // namespace
 
 void Socket::sendAll(const void* buf, size_t bytes) {
     const char* ptr = static_cast<const char*>(buf);
     while (bytes > 0) {
-        const size_t amount = std::min(bytes, static_cast<size_t>(std::numeric_limits<ssize_t>::max()));
-#ifdef MSG_NOSIGNAL
-        ssize_t n = ::send(fd, ptr, amount, MSG_NOSIGNAL);
-#else
-        ssize_t n = ::send(fd, ptr, amount, 0);
-#endif
-        if (n < 0 && errno == EINTR)
+        size_t n = trySend(fd, ptr, bytes);
+        if (!n) {
+            waitIO(fd, POLLOUT, timeout_);
             continue;
-        if (n < 0)
-            throwError("send");
-        if (n == 0)
-            throw std::runtime_error("send made no progress");
+        }
         ptr += n;
-        bytes -= static_cast<size_t>(n);
+        bytes -= n;
     }
 }
 
 void Socket::recvAll(void* buf, size_t bytes) {
     char* ptr = static_cast<char*>(buf);
     while (bytes > 0) {
-        const size_t amount = std::min(bytes, static_cast<size_t>(std::numeric_limits<ssize_t>::max()));
-        ssize_t n = ::recv(fd, ptr, amount, 0);
-        if (n < 0 && errno == EINTR)
+        size_t n = tryRecv(fd, ptr, bytes);
+        if (!n) {
+            waitIO(fd, POLLIN, timeout_);
             continue;
-        if (n < 0)
-            throwError("recv");
-        if (n == 0)
-            throw std::runtime_error("Peer disconnected");
+        }
         ptr += n;
-        bytes -= static_cast<size_t>(n);
+        bytes -= n;
     }
 }
 
 void sendRecv(Socket& next, const void* sendBuf, size_t sendBytes,
               Socket& prev, void* recvBuf, size_t recvBytes) {
-    std::exception_ptr sendError;
-    auto& helper = detail::DuplexHelper::local();
-    helper.start([&] {
-        try {
-            next.sendAll(sendBuf, sendBytes);
-        } catch (...) {
-            sendError = std::current_exception();
-            next.shutdown();
-            prev.shutdown();
-        }
-    });
-
-    std::exception_ptr recvError;
+    using Clock = std::chrono::steady_clock;
+    const char* out = static_cast<const char*>(sendBuf);
+    char* in = static_cast<char*>(recvBuf);
     try {
-        prev.recvAll(recvBuf, recvBytes);
+        if ((sendBytes && next.fd < 0) || (recvBytes && prev.fd < 0))
+            throw std::system_error(EBADF, std::generic_category(), "sendRecv");
+        auto lastProgress = Clock::now();
+        while (sendBytes || recvBytes) {
+            size_t sent = sendBytes ? trySend(next.fd, out, sendBytes) : 0;
+            out += sent;
+            sendBytes -= sent;
+            size_t received = recvBytes ? tryRecv(prev.fd, in, recvBytes) : 0;
+            in += received;
+            recvBytes -= received;
+            if (sent || received) {
+                lastProgress = Clock::now();
+                continue;
+            }
+
+            // Neither direction can move: sleep until either socket is ready.
+            pollfd descriptors[2];
+            nfds_t count = 0;
+            if (sendBytes)
+                descriptors[count++] = {next.fd, POLLOUT, 0};
+            if (recvBytes) {
+                if (count && descriptors[0].fd == prev.fd)
+                    descriptors[0].events |= POLLIN;
+                else
+                    descriptors[count++] = {prev.fd, POLLIN, 0};
+            }
+            // Honor setTimeout(): fail after that long without any progress.
+            std::chrono::milliseconds limit{0};
+            for (auto candidate : {sendBytes ? next.timeout_ : std::chrono::milliseconds{0},
+                                   recvBytes ? prev.timeout_ : std::chrono::milliseconds{0}})
+                if (candidate.count() > 0 && (limit.count() == 0 || candidate < limit))
+                    limit = candidate;
+            int wait = -1;
+            if (limit.count() > 0) {
+                auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+                    limit - (Clock::now() - lastProgress));
+                if (remaining.count() <= 0)
+                    throw std::system_error(ETIMEDOUT, std::generic_category(), "sendRecv timeout");
+                wait = static_cast<int>(std::min<std::int64_t>(
+                    remaining.count(), std::numeric_limits<int>::max()));
+            }
+            int ready = ::poll(descriptors, count, wait);
+            if (ready < 0 && errno != EINTR)
+                throwError("poll");
+            for (nfds_t i = 0; ready > 0 && i < count; ++i)
+                if (descriptors[i].revents & POLLNVAL)
+                    throw std::system_error(EBADF, std::generic_category(), "poll");
+            // Errors and hangups surface on the next send/recv attempt.
+        }
     } catch (...) {
-        recvError = std::current_exception();
+        // Wake any peer thread blocked on these sockets; discard the communicator.
         next.shutdown();
         prev.shutdown();
+        throw;
     }
-    helper.wait();
-    if (sendError)
-        std::rethrow_exception(sendError);
-    if (recvError)
-        std::rethrow_exception(recvError);
 }
 
 void sendRecv(Socket& next, const void* sendBuf, Socket& prev,

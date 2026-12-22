@@ -1,5 +1,5 @@
 #include "rdma.h"
-#include "../duplex_helper.h"
+#include "../spin.h"
 
 #include <fcntl.h>
 #include <netdb.h>

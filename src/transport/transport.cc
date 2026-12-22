@@ -1,5 +1,5 @@
 #include "transport.h"
-#include "../duplex_helper.h"
+#include "../spin.h"
 
 #include <exception>
 #include <stdexcept>
@@ -58,10 +58,12 @@ void sendRecv(Transport& next, const void* sendBuf,
         asyncSendRecv(next, sendBuf, sendBytes, prev, recvBuf, recvBytes);
         return;
     }
+    if (next.sendRecvDirect(sendBuf, sendBytes, prev, recvBuf, recvBytes))
+        return;
 
+    // Mixed or custom blocking transports: run the send on its own thread.
     std::exception_ptr sendError;
-    auto& helper = detail::DuplexHelper::local();
-    helper.start([&] {
+    std::thread sender([&] {
         try {
             next.send(sendBuf, sendBytes);
         } catch (...) {
@@ -80,7 +82,7 @@ void sendRecv(Transport& next, const void* sendBuf,
         prev.shutdown();
     }
 
-    helper.wait();
+    sender.join();
 
     if (sendError)
         std::rethrow_exception(sendError);

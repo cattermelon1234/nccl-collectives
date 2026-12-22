@@ -62,7 +62,13 @@ Zero counts allow null buffers. Other buffer overlap is unsupported. A transfer
 error shuts down both ring connections and propagates an exception; discard that
 communicator. Collective I/O is blocking without a default timeout, so an alive
 peer that stops participating can stall a collective. Call `setTimeout` on both
-ring sockets if the application needs I/O timeouts.
+ring sockets if the application needs I/O timeouts: an operation fails after that
+long without progress.
+
+Connected sockets are non-blocking, and all waits go through `poll()`. Each ring
+step's `sendRecv` runs on the calling thread: it alternates non-blocking sends to
+the next rank with receives from the previous rank, and sleeps in `poll()` on both
+sockets only when neither can progress. No extra threads are created.
 
 Bootstrap sends native records, so ranks currently need matching ABI and byte
 order. The demo uses loopback; the startup API accepts addresses for other hosts.
@@ -173,9 +179,9 @@ The blocking `send` and `recv` methods submit to the same engine and wait on the
 returned request. They can be mixed with asynchronous calls in FIFO order. The
 `sendRecv(Transport&, ...)` helper performs blocking duplex transfers. When both
 transports support native asynchronous I/O, as `RDMATransport` does, it submits both
-directions and spins on them without a helper thread. Otherwise, as for TCP, the
-send runs on one persistent helper thread per calling thread rather than a new
-thread per call.
+directions and spins on them on the calling thread. `TCPTransport` pairs use the
+socket `poll()` loop, also on the calling thread. Only other combinations, such as
+mixed or custom transports, run the send on a separate thread per call.
 
 Zero-byte operations accept null buffers and return completed requests, including
 after shutdown. Listener accept and connection establishment remain blocking.

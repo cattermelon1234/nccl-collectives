@@ -20,6 +20,8 @@ public:
     void connect(const std::string& ip, uint16_t port,
                  std::chrono::milliseconds timeout = std::chrono::seconds(5));
     Socket accept(std::chrono::milliseconds timeout = std::chrono::milliseconds(0));
+    // Fails send/recv after this long without progress; 0 waits forever.
+    // sendRecv applies the same limit to its poll() loop.
     void setTimeout(std::chrono::milliseconds timeout);
     void sendAll(const void* buf, size_t bytes);
     void recvAll(void* buf, size_t bytes);
@@ -31,8 +33,12 @@ public:
 
 private:
     int fd = -1;
+    std::chrono::milliseconds timeout_{0};
+    friend void sendRecv(Socket&, const void*, size_t, Socket&, void*, size_t);
 };
 
+// Sends to `next` while receiving from `prev` on the calling thread: non-blocking
+// attempts in both directions, sleeping in poll() when neither can progress.
 // On failure both sockets are shut down; the communicator must be discarded.
 void sendRecv(Socket& next, const void* sendBuf, size_t sendBytes,
               Socket& prev, void* recvBuf, size_t recvBytes);

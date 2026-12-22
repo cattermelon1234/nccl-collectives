@@ -6,7 +6,7 @@ LDLIBS += -pthread
 
 TRANSPORT_SOURCES := src/transport/transport.cc src/transport/tcp.cc
 RDMA_SOURCES := src/transport/rdma.cc src/transport/transport.cc
-RDMA_HEADERS := src/transport/rdma.h src/transport/transport.h src/duplex_helper.h
+RDMA_HEADERS := src/transport/rdma.h src/transport/transport.h src/spin.h
 COLLECTIVE_SOURCES := src/collectives/allgather.cpp src/collectives/allreduce.cpp
 LIB_SOURCES := src/socket.cc src/startup.cc $(COLLECTIVE_SOURCES) $(TRANSPORT_SOURCES)
 HEADERS := $(wildcard include/*.h src/*.h src/transport/*.h)
@@ -32,7 +32,7 @@ build/socket_test: tests/socket_test.cc src/socket.cc include/socket.h Makefile 
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/socket_test.cc src/socket.cc $(LDFLAGS) $(LDLIBS) -o $@
 
 build/local_test: tests/local_test.cc tests/collective_checks.h $(LIB_SOURCES) $(HEADERS) Makefile | build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) tests/local_test.cc $(LIB_SOURCES) $(LDFLAGS) $(LDLIBS) -o $@
+	$(CXX) $(CPPFLAGS) -Isrc/transport $(CXXFLAGS) tests/local_test.cc $(LIB_SOURCES) $(LDFLAGS) $(LDLIBS) -o $@
 
 build/rdma_smoke: tests/rdma_smoke.cc $(RDMA_SOURCES) $(RDMA_HEADERS) Makefile | build
 	$(CXX) $(CPPFLAGS) -Isrc/transport $(CXXFLAGS) tests/rdma_smoke.cc $(RDMA_SOURCES) $(LDFLAGS) $(LDLIBS) $(RDMA_LDLIBS) -o $@

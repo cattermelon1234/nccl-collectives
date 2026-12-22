@@ -24,10 +24,19 @@ class Transport {
   virtual bool supportsAsync() const { return false; }
   virtual std::unique_ptr<Operation> startSend(const void* buf, std::size_t bytes);
   virtual std::unique_ptr<Operation> startRecv(void* buf, std::size_t bytes);
+
+  // Perform the whole duplex transfer on the calling thread when `prev` is a
+  // compatible transport (TCP: one poll() loop over both sockets). Returns
+  // false, without transferring anything, when it cannot.
+  virtual bool sendRecvDirect(const void* sendBuf, std::size_t sendBytes,
+                              Transport& prev, void* recvBuf, std::size_t recvBytes) {
+    (void)sendBuf, (void)sendBytes, (void)prev, (void)recvBuf, (void)recvBytes;
+    return false;
+  }
 };
 
 // Transfer both directions concurrently. On failure, shut down both transports.
-// Native asynchronous transports are driven directly; others run the send on a
-// persistent per-thread helper.
+// Native asynchronous transports are driven from the calling thread, as are
+// transports with sendRecvDirect; any other pairing spawns a thread per call.
 void sendRecv(Transport& next, const void* sendBuf, std::size_t sendBytes,
               Transport& prev, void* recvBuf, std::size_t recvBytes);

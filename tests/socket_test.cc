@@ -3,6 +3,7 @@
 #include <sys/socket.h>
 
 #include <chrono>
+#include <thread>
 #include <iostream>
 #include <stdexcept>
 #include <utility>
@@ -51,6 +52,40 @@ void receiverFailure() {
     });
 }
 
+void duplexTimeout() {
+    auto sockets = makePair();
+    sockets.first.setTimeout(std::chrono::milliseconds(50));
+    char byte = 0;
+    auto start = std::chrono::steady_clock::now();
+    // poll() ignores SO_RCVTIMEO; sendRecv must enforce setTimeout itself.
+    expectFailure([&] { sendRecv(sockets.first, nullptr, 0, sockets.first, &byte, 1); });
+    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(2))
+        throw std::runtime_error("sendRecv ignored the socket timeout");
+}
+
+void simultaneousLargeExchange() {
+    // Both ends send more than the socket buffers hold before either receives:
+    // sequential send-then-receive would deadlock.
+    auto sockets = makePair();
+    const size_t bytes = 16 * 1024 * 1024;
+    std::vector<char> a(bytes), b(bytes), fromA(bytes), fromB(bytes);
+    for (size_t i = 0; i < bytes; ++i) {
+        a[i] = static_cast<char>(i % 251);
+        b[i] = static_cast<char>(i % 241);
+    }
+    std::exception_ptr error;
+    std::thread peer([&] {
+        try { sendRecv(sockets.second, b.data(), bytes, sockets.second, fromA.data(), bytes); }
+        catch (...) { error = std::current_exception(); }
+    });
+    sendRecv(sockets.first, a.data(), bytes, sockets.first, fromB.data(), bytes);
+    peer.join();
+    if (error)
+        std::rethrow_exception(error);
+    if (fromA != a || fromB != b)
+        throw std::runtime_error("Duplex exchange corrupted data");
+}
+
 void timeoutAndMove() {
     auto sockets = makePair();
     sockets.first.setTimeout(std::chrono::milliseconds(50));
@@ -71,6 +106,8 @@ int main() {
     try {
         senderFailure();
         receiverFailure();
+        duplexTimeout();
+        simultaneousLargeExchange();
         timeoutAndMove();
         std::cout << "Socket failure handling passed\n";
         return 0;

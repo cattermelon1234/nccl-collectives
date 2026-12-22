@@ -1,10 +1,12 @@
 #include "collective_checks.h"
+#include "tcp.h"
 
 #include <sys/socket.h>
 
 #include <exception>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -58,6 +60,39 @@ void checkRing(int worldSize) {
     }
 }
 
+// The same collectives over TCPTransport, which sendRecv drives with one poll() loop.
+void checkTransportRing(int worldSize) {
+    std::vector<std::unique_ptr<TCPTransport>> previous(worldSize), next(worldSize);
+    for (int rank = 0; rank < worldSize; ++rank) {
+        int descriptors[2];
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, descriptors) < 0)
+            throw std::runtime_error("socketpair failed");
+        next[rank] = std::make_unique<TCPTransport>(Socket(descriptors[0]));
+        previous[(rank + 1) % worldSize] = std::make_unique<TCPTransport>(Socket(descriptors[1]));
+    }
+    std::vector<std::exception_ptr> errors(worldSize);
+    std::vector<std::thread> ranks;
+    for (int rank = 0; rank < worldSize; ++rank) {
+        ranks.emplace_back([&, rank] {
+            try {
+                TransportCommunicationInfo comm{worldSize, rank, *previous[rank], *next[rank]};
+                test::checkCollectives(comm);
+            } catch (...) {
+                errors[rank] = std::current_exception();
+                for (int peer = 0; peer < worldSize; ++peer) {
+                    previous[peer]->shutdown();
+                    next[peer]->shutdown();
+                }
+            }
+        });
+    }
+    for (auto& rank : ranks)
+        rank.join();
+    for (const auto& error : errors)
+        if (error)
+            std::rethrow_exception(error);
+}
+
 template <class Function>
 void expectInvalid(Function&& function) {
     try {
@@ -97,6 +132,10 @@ int main() {
             std::cout << "PASS: " << ranks << " ranks over local socket pairs: "
                       << "empty/tiny/uneven/large buffers, in-place all-gather, all-reduce\n"
                       << std::flush;
+        }
+        for (int ranks : {2, 5}) {
+            checkTransportRing(ranks);
+            std::cout << "PASS: " << ranks << " ranks over TCPTransport socket pairs\n" << std::flush;
         }
         return 0;
     } catch (const std::exception& error) {
