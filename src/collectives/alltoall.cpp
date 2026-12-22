@@ -47,7 +47,7 @@ void allToAllRing(const float *input, float *output, std::size_t chunkSize,
   // 6], [3, 4, 7, 8]
   int sendIdx = comm.rank;
   for (int step = 1; step < comm.worldSize; ++step) {
-    const int recvIdx = (rank - step - 1 + n) % n;
+    const int recvIdx = (rank - step + n) % n;
     const std::size_t bytes = (n - step) * chunkSize * sizeof(float);
     sendRecv(comm.next, sendBuf.data() + (step == 1 ? 0 : chunkSize), bytes,
              comm.prev, recvBuf.data(), bytes);
