@@ -1,4 +1,5 @@
 #include "socket.h"
+#include "duplex_helper.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -214,7 +215,8 @@ void Socket::recvAll(void* buf, size_t bytes) {
 void sendRecv(Socket& next, const void* sendBuf, size_t sendBytes,
               Socket& prev, void* recvBuf, size_t recvBytes) {
     std::exception_ptr sendError;
-    std::thread sender([&] {
+    auto& helper = detail::DuplexHelper::local();
+    helper.start([&] {
         try {
             next.sendAll(sendBuf, sendBytes);
         } catch (...) {
@@ -232,7 +234,7 @@ void sendRecv(Socket& next, const void* sendBuf, size_t sendBytes,
         next.shutdown();
         prev.shutdown();
     }
-    sender.join();
+    helper.wait();
     if (sendError)
         std::rethrow_exception(sendError);
     if (recvError)

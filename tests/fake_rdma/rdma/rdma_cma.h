@@ -10,14 +10,17 @@ struct ibv_qp;
 struct ibv_pd;
 struct ibv_cq;
 struct ibv_srq;
-struct ibv_mr;
+namespace fake { struct Endpoint; }
+// Complete so the transport can read rkey, as with real verbs.
+struct ibv_mr { fake::Endpoint* owner; void* addr; size_t length; uint32_t rkey; bool remoteWrite; };
 struct rdma_event_channel { int fd; };
 enum ibv_qp_type { IBV_QPT_RC = 2 };
 enum ibv_qp_state { IBV_QPS_ERR = 6 };
 enum ibv_wc_status { IBV_WC_SUCCESS = 0, IBV_WC_LOC_LEN_ERR = 1, IBV_WC_WR_FLUSH_ERR = 5 };
-enum ibv_wc_opcode { IBV_WC_SEND = 0, IBV_WC_RECV = 128 };
+enum ibv_wc_opcode { IBV_WC_SEND = 0, IBV_WC_RDMA_WRITE = 1, IBV_WC_RECV = 128 };
 constexpr int IBV_SEND_SIGNALED = 2;
 constexpr int IBV_QP_STATE = 1;
+constexpr int IBV_QP_MIN_RNR_TIMER = 1 << 10;
 constexpr int RDMA_PS_TCP = 0x106;
 constexpr int RAI_PASSIVE = 1;
 
@@ -39,7 +42,7 @@ struct ibv_qp_init_attr {
     ibv_qp_type qp_type;
     int sq_sig_all;
 };
-struct ibv_qp_attr { ibv_qp_state qp_state; };
+struct ibv_qp_attr { ibv_qp_state qp_state; uint8_t min_rnr_timer; };
 struct rdma_cm_id {
     rdma_event_channel* channel;
     void* context;

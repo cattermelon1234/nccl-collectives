@@ -27,11 +27,14 @@ namespace fake { struct Endpoint; }
 struct ibv_pd {};
 struct ibv_qp { fake::Endpoint* owner; };
 struct ibv_cq { fake::Endpoint* owner; bool sending; std::deque<ibv_wc> completions; };
-struct ibv_mr { fake::Endpoint* owner; void* addr; size_t length; };
 
 namespace fake {
 std::mutex mutex;
 int endpoints = 0, registrations = 0, addresses = 0;
+// Sends that reached a receiver with no posted receive (RNR on real hardware).
+int rnrEvents = 0;
+int rnrTimerSets = 0;
+uint32_t nextKey = 1;
 std::atomic<unsigned> polls{0};
 std::mutex failureMutex;
 std::string failOperation;
@@ -74,11 +77,17 @@ struct Endpoint {
         size_t bytes;
         void* context;
         std::vector<char> snapshot;
+        bool write = false;
+        uint64_t remoteAddress = 0;
+        uint32_t remoteKey = 0;
     };
     std::deque<Work> postedReceives;
     std::deque<Work> pendingSends;
     std::set<void*> receiveContexts, sendContexts;
+    std::set<ibv_mr*> writable;
+    // Maximum outstanding sends from data slots (contexts 1..NUM_SLOTS).
     size_t maxSendsOutstanding = 0;
+    uint8_t minRnrTimer = 0;
     std::shared_ptr<Link> link;
 
     explicit Endpoint(bool withQP = true) : qpAlive(withQP) {
@@ -102,9 +111,30 @@ struct Endpoint {
 
     void pump() {
         Endpoint* receiver = peer();
-        while (!pendingSends.empty() && receiver && !receiver->postedReceives.empty() &&
-               !stopped && !receiver->stopped) {
+        while (!pendingSends.empty() && receiver && !stopped && !receiver->stopped) {
             auto& send = pendingSends.front();
+            if (send.write) {
+                // RDMA write: lands in the peer's registered memory, no receive.
+                bool valid = false;
+                for (ibv_mr* mr : receiver->writable) {
+                    uintptr_t base = reinterpret_cast<uintptr_t>(mr->addr);
+                    valid |= mr->rkey == send.remoteKey && send.remoteAddress >= base &&
+                             send.remoteAddress - base <= mr->length - send.bytes;
+                }
+                check(valid && send.bytes == sizeof(uint64_t) && send.remoteAddress % 8 == 0,
+                      "invalid RDMA write target");
+                uint64_t value;
+                std::memcpy(&value, send.addr, sizeof(value));
+                __atomic_store_n(reinterpret_cast<uint64_t*>(send.remoteAddress), value, __ATOMIC_RELEASE);
+                sendCQ.completions.push_back({reinterpret_cast<uintptr_t>(send.context),
+                                             IBV_WC_SUCCESS, IBV_WC_RDMA_WRITE, 0});
+                pendingSends.pop_front();
+                continue;
+            }
+            if (receiver->postedReceives.empty()) {
+                ++rnrEvents;
+                break;
+            }
             auto& receive = receiver->postedReceives.front();
             check(send.bytes <= receive.bytes, "send exceeds posted receive");
             check(std::memcmp(send.addr, send.snapshot.data(), send.bytes) == 0,
@@ -116,7 +146,7 @@ struct Endpoint {
             sendCQ.completions.push_back({reinterpret_cast<uintptr_t>(send.context),
                                          IBV_WC_SUCCESS, IBV_WC_SEND, 0});
             check(receiver->recvCQ.completions.size() <= RDMATransport::NUM_SLOTS &&
-                  sendCQ.completions.size() <= RDMATransport::NUM_SLOTS, "CQ overflow");
+                  sendCQ.completions.size() <= RDMATransport::NUM_SLOTS + 2, "CQ overflow");
             receiver->postedReceives.pop_front();
             pendingSends.pop_front();
         }
@@ -140,6 +170,7 @@ Endpoint& state(rdma_cm_id* id) { return *static_cast<Endpoint*>(id->context); }
 
 void noLeaks() {
     check(endpoints == 0 && registrations == 0 && addresses == 0, "RDMA resource leak");
+    check(rnrEvents == 0, "send reached a receiver without a posted receive (credit violation)");
     check(failOperation.empty() && failRegistration == 0, "failure injection not exercised");
 }
 } // namespace fake
@@ -161,7 +192,7 @@ int rdma_create_ep(rdma_cm_id** id, rdma_addrinfo* info, ibv_pd*, ibv_qp_init_at
     if (fake::fail("create"))
         return -1;
     fake::check(attr->qp_type == IBV_QPT_RC && !attr->send_cq && !attr->recv_cq &&
-                attr->cap.max_send_wr >= RDMATransport::NUM_SLOTS &&
+                attr->cap.max_send_wr >= RDMATransport::NUM_SLOTS + 2 &&
                 attr->cap.max_recv_wr >= RDMATransport::NUM_SLOTS &&
                 attr->cap.max_send_sge >= 1 && attr->cap.max_recv_sge >= 1,
                 "invalid QP attributes");
@@ -202,7 +233,7 @@ int rdma_get_request(rdma_cm_id*, rdma_cm_id** id) {
 }
 int rdma_connect(rdma_cm_id* id, rdma_conn_param* params) {
     auto& endpoint = fake::state(id);
-    fake::check(endpoint.postedReceives.size() == RDMATransport::NUM_SLOTS && endpoint.regions == 2, "receive not posted before connect");
+    fake::check(endpoint.postedReceives.size() == RDMATransport::NUM_SLOTS && endpoint.regions == 3, "receive not posted before connect");
     fake::check(params->rnr_retry_count == 7, "RNR retries must allow delayed receivers");
     if (fake::fail("connect"))
         return -1;
@@ -228,6 +259,12 @@ int rdma_disconnect(rdma_cm_id* id) {
 }
 int ibv_modify_qp(ibv_qp* qp, ibv_qp_attr* attr, int mask) {
     std::lock_guard<std::mutex> lock(fake::mutex);
+    if (mask == IBV_QP_MIN_RNR_TIMER) {
+        fake::check(qp->owner->connected, "RNR timer must be set after connection");
+        qp->owner->minRnrTimer = attr->min_rnr_timer;
+        ++fake::rnrTimerSets;
+        return 0;
+    }
     fake::check(attr->qp_state == IBV_QPS_ERR && mask == IBV_QP_STATE, "expected QP error");
     qp->owner->flush();
     return 0;
@@ -240,12 +277,25 @@ ibv_mr* rdma_reg_msgs(rdma_cm_id* id, void* addr, size_t length) {
     auto& endpoint = fake::state(id);
     ++endpoint.regions;
     ++fake::registrations;
-    return new ibv_mr{&endpoint, addr, length};
+    return new ibv_mr{&endpoint, addr, length, fake::nextKey++, false};
+}
+ibv_mr* rdma_reg_write(rdma_cm_id* id, void* addr, size_t length) {
+    ibv_mr* mr = rdma_reg_msgs(id, addr, length);
+    if (mr) {
+        std::lock_guard<std::mutex> lock(fake::mutex);
+        mr->remoteWrite = true;
+        mr->owner->writable.insert(mr);
+    }
+    return mr;
 }
 int rdma_dereg_mr(ibv_mr* mr) {
     fake::check(!mr->owner->qpAlive, "MR unpinned while QP still alive");
     --mr->owner->regions;
     --fake::registrations;
+    {
+        std::lock_guard<std::mutex> lock(fake::mutex);
+        mr->owner->writable.erase(mr);
+    }
     delete mr;
     return 0;
 }
@@ -276,11 +326,29 @@ int rdma_post_send(rdma_cm_id* id, void* context, void* addr, size_t length, ibv
     fake::check(contains(mr, addr, length) && length <= RDMATransport::SLOT_SIZE &&
                 (flags & IBV_SEND_SIGNALED) && endpoint.sendContexts.insert(context).second,
                 "invalid send slot or premature reuse");
-    fake::check(endpoint.sendContexts.size() <= RDMATransport::NUM_SLOTS, "send queue overflow");
-    endpoint.maxSendsOutstanding = std::max(endpoint.maxSendsOutstanding, endpoint.sendContexts.size());
+    fake::check(endpoint.sendContexts.size() <= RDMATransport::NUM_SLOTS + 2, "send queue overflow");
+    size_t dataSends = std::count_if(endpoint.sendContexts.begin(), endpoint.sendContexts.end(),
+        [](void* c) { return reinterpret_cast<uintptr_t>(c) <= RDMATransport::NUM_SLOTS; });
+    endpoint.maxSendsOutstanding = std::max(endpoint.maxSendsOutstanding, dataSends);
     if (endpoint.stopped) { errno = EIO; return -1; }
     const char* begin = static_cast<const char*>(addr);
     endpoint.pendingSends.push_back({addr, length, context, std::vector<char>(begin, begin + length)});
+    endpoint.pump();
+    return 0;
+}
+int rdma_post_write(rdma_cm_id* id, void* context, void* addr, size_t length, ibv_mr* mr,
+                    int flags, uint64_t remoteAddress, uint32_t remoteKey) {
+    std::lock_guard<std::mutex> lock(fake::mutex);
+    if (fake::fail("write"))
+        return -1;
+    auto& endpoint = fake::state(id);
+    fake::check(contains(mr, addr, length) && (flags & IBV_SEND_SIGNALED) &&
+                endpoint.sendContexts.insert(context).second, "invalid RDMA write");
+    fake::check(endpoint.sendContexts.size() <= RDMATransport::NUM_SLOTS + 2, "send queue overflow");
+    if (endpoint.stopped) { errno = EIO; return -1; }
+    const char* begin = static_cast<const char*>(addr);
+    endpoint.pendingSends.push_back({addr, length, context, std::vector<char>(begin, begin + length),
+                                     true, remoteAddress, remoteKey});
     endpoint.pump();
     return 0;
 }
@@ -371,7 +439,7 @@ void lifecycleAndFailures() {
         expectFailure([] { connectRDMA("192.0.2.1", 1234); });
         fake::noLeaks();
     }
-    for (int index : {1, 2}) {
+    for (int index : {1, 2, 3}) {
         fake::failRegistration = index;
         expectFailure([] { connectRDMA("192.0.2.1", 1234); });
         fake::noLeaks();
@@ -384,8 +452,10 @@ void lifecycleAndFailures() {
             fake::check(fake::endpoints == 1 && fake::registrations == 0,
                         "failed accept leaked an endpoint");
         }
+        int before = fake::rnrTimerSets;
         auto accepted = listener.accept();
         auto connected = connectRDMA("192.0.2.1", 1234);
+        fake::check(fake::rnrTimerSets == before + 2, "accept/connect must shorten the RNR timer");
         connected->shutdown();
         connected->shutdown();
         connected->send(nullptr, 0);
@@ -438,7 +508,7 @@ void asyncProgressAndSlots() {
     auto copiedHandle = send;
     waitUntil([&] {
         std::lock_guard<std::mutex> lock(fake::mutex);
-        return endpoint->sendCQ.completions.size() == RDMATransport::NUM_SLOTS;
+        return endpoint->maxSendsOutstanding == RDMATransport::NUM_SLOTS;
     });
     fake::check(!send.test() && !receive.test(), "async submission completed before its CQEs");
     {
@@ -478,6 +548,34 @@ void asyncProgressAndSlots() {
     expectFailure([&] { (void)pair.second->recvAsync(nullptr, 1); });
 }
 
+void creditFlowControl() {
+    fake::Endpoint* endpoint;
+    auto pair = makePair(&endpoint);
+    // Several windows sent before the receiver asks: like all-reduce computing
+    // between steps. Credits must hold sends back (noLeaks() checks for RNR).
+    std::vector<char> input(5 * RDMATransport::BUFFER_SIZE + 99), output(input.size());
+    for (size_t i = 0; i < input.size(); ++i)
+        input[i] = static_cast<char>((i * 7 + 3) % 251);
+    auto send = pair.first->sendAsync(input.data(), input.size());
+    waitUntil([&] {
+        std::lock_guard<std::mutex> lock(fake::mutex);
+        return endpoint->peer()->postedReceives.empty();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    fake::check(!send.test(), "send completed without receiver credits");
+    pair.second->recv(output.data(), output.size());
+    send.wait();
+    fake::check(input == output, "credit-limited transfer corrupted data");
+    // Both directions, each with its own credits and hello.
+    std::vector<char> back(input.size()), echoed(input.size());
+    concurrently(pair, [&] {
+        sendRecv(*pair.first, input.data(), input.size(), *pair.first, back.data(), back.size());
+    }, [&] {
+        sendRecv(*pair.second, output.data(), output.size(), *pair.second, echoed.data(), echoed.size());
+    });
+    fake::check(back == input && echoed == input, "duplex credit transfer corrupted data");
+}
+
 void asyncDestruction() {
     fake::Endpoint* endpoint;
     auto pair = makePair(&endpoint);
@@ -485,9 +583,10 @@ void asyncDestruction() {
     char byte{};
     auto receive = pair.first->recvAsync(&byte, 1);
     auto send = pair.first->sendAsync(input.data(), input.size());
+    // The idle peer's receive window fills; credits then hold the rest back.
     waitUntil([&] {
         std::lock_guard<std::mutex> lock(fake::mutex);
-        return !endpoint->pendingSends.empty();
+        return endpoint->peer()->postedReceives.empty();
     });
     auto queued = pair.first->sendAsync(&byte, 1); // Submission must not wait for a free slot.
     fake::check(!send.test() && !queued.test() && !receive.test(), "expected pending async requests");
@@ -557,10 +656,10 @@ void cancellationAndErrors() {
                 sendRecv(*pair.first, large.data(), large.size(), *pair.first, &byte, 1);
             });
         });
-        // Wait until all 16 remote receive slots are full and a later window stalls.
+        // Wait until all 16 remote receive slots are full and credits stall the sender.
         waitUntil([&] {
             std::lock_guard<std::mutex> lock(fake::mutex);
-            return !endpoint->pendingSends.empty();
+            return endpoint->peer()->postedReceives.empty();
         });
         {
             std::lock_guard<std::mutex> lock(fake::mutex);
@@ -573,6 +672,9 @@ void cancellationAndErrors() {
     {
         auto pair = makePair();
         char byte = 1;
+        // Exchange once so the hello slot is already reposted.
+        pair.first->send(&byte, 1);
+        pair.second->recv(&byte, 1);
         pair.first->send(&byte, 1);
         fake::inject("receive");
         pair.second->recv(&byte, 1); // Delivered bytes complete before a repost failure.
@@ -614,6 +716,8 @@ int main() {
         streamsAndDuplex();
         fake::noLeaks();
         asyncProgressAndSlots();
+        fake::noLeaks();
+        creditFlowControl();
         fake::noLeaks();
         asyncDestruction();
         fake::noLeaks();

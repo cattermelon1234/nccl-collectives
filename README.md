@@ -113,13 +113,25 @@ peer->send(request, sizeof(request));
 Compile `src/transport/rdma.cc` and `src/transport/transport.cc` with your program
 and link `-lrdmacm -libverbs -pthread`. An empty listener IP binds all local
 addresses. The transport registers two internal 4 MiB regions, each divided into
-`NUM_SLOTS = 16` slots of `SLOT_SIZE = 256 * 1024` bytes. All 16 receive slots are
-posted before connection establishment. Up to 16 signaled sends can be in flight;
-a send slot is reused only after its completion is polled. A receive slot is
-reposted after all its bytes have been consumed.
+`NUM_SLOTS = 16` slots of `SLOT_SIZE = 256 * 1024` bytes, plus a small control
+region that the peer may RDMA-write. All 16 receive slots are posted before
+connection establishment. Up to 16 signaled sends can be in flight; a send slot is
+reused only after its completion is polled. A receive slot is reposted after all
+its bytes have been consumed.
 
-Send/receive calls act as a byte stream. Rebuild both peers with this slot-based
-transport, or ensure external peers send RDMA messages no larger than 256 KiB.
+Sends use credit-based flow control. A sender only posts into receive slots the
+peer has advertised as free, starting with the 16 posted before connecting. As
+the receiver reposts consumed slots, it RDMA-writes its running repost count
+into the sender's control region. These writes use no receive slot, so credit
+traffic cannot itself exhaust the receive queue. The first message in each
+direction is a 16-byte hello carrying that control region's address and key. A
+sender facing a slow receiver (for example, one summing between all-reduce
+steps) therefore waits locally instead of drawing receiver-not-ready (RNR) NAKs.
+After connecting, both sides also lower the responder's RNR NAK delay to
+`MIN_RNR_TIMER` (0.01 ms) from the rdma_cm default (often 655 ms), as a safety net.
+
+Send/receive calls act as a byte stream. Both peers must use this transport,
+since the hello and credit protocol are part of the wire format.
 Different send/receive call boundaries are supported. Requests are FIFO in each
 direction, and both directions can progress simultaneously.
 
@@ -130,8 +142,10 @@ without waiting for network I/O or an available slot. A single background progre
 thread per transport starts on first nonempty submission. It polls both CQs,
 copies data through the registered slots, completes requests, and refills the
 window. Transfers larger than 4 MiB keep progressing while the application computes;
-no application progress calls are required. Idle workers sleep. This uses a CPU
-thread and staging copies; application buffers do not need registration.
+no application progress calls are required. The worker busy-polls while work is
+pending, keeps spinning for 2 ms after going idle, then sleeps until the next
+submission. `Request::wait()` likewise spins for up to 2 ms before blocking. This
+uses CPU cores and staging copies; application buffers do not need registration.
 
 ~~~cpp
 std::vector<char> input(8 * 1024 * 1024, 'x');
@@ -157,7 +171,11 @@ Dropping a handle does not cancel its operation or release its buffer obligation
 
 The blocking `send` and `recv` methods submit to the same engine and wait on the
 returned request. They can be mixed with asynchronous calls in FIFO order. The
-`sendRecv(Transport&, ...)` helper remains available for blocking duplex transfers.
+`sendRecv(Transport&, ...)` helper performs blocking duplex transfers. When both
+transports support native asynchronous I/O, as `RDMATransport` does, it submits both
+directions and spins on them without a helper thread. Otherwise, as for TCP, the
+send runs on one persistent helper thread per calling thread rather than a new
+thread per call.
 
 Zero-byte operations accept null buffers and return completed requests, including
 after shutdown. Listener accept and connection establishment remain blocking.
@@ -170,7 +188,8 @@ threads calling transport methods before destroying it.
 
 The constructor takes ownership of its `rdma_cm_id`, even if it throws. Custom
 endpoints must have an RC QP, a private synchronous CM channel, and separate
-private send/receive CQs with capacity for at least 16 requests in each direction.
+private send/receive CQs. The send queue and CQ need capacity for 18 requests (16
+data slots, one hello, and one credit write). The receive side needs 16.
 
 The original `startup()` and demo use TCP sockets. `TransportCommunicationInfo`
 accepts existing transport endpoints for the same collective algorithms:

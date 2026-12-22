@@ -6,10 +6,10 @@ LDLIBS += -pthread
 
 TRANSPORT_SOURCES := src/transport/transport.cc src/transport/tcp.cc
 RDMA_SOURCES := src/transport/rdma.cc src/transport/transport.cc
-RDMA_HEADERS := src/transport/rdma.h src/transport/transport.h
+RDMA_HEADERS := src/transport/rdma.h src/transport/transport.h src/duplex_helper.h
 COLLECTIVE_SOURCES := src/collectives/allgather.cpp src/collectives/allreduce.cpp
 LIB_SOURCES := src/socket.cc src/startup.cc $(COLLECTIVE_SOURCES) $(TRANSPORT_SOURCES)
-HEADERS := $(wildcard include/*.h src/transport/*.h)
+HEADERS := $(wildcard include/*.h src/*.h src/transport/*.h)
 RDMA_LDLIBS ?= -lrdmacm -libverbs
 
 .PHONY: all rdma rdma-bench test test-local test-rdma-fake clean
